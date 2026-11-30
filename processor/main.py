@@ -25,6 +25,8 @@ import zarr
 from zarr.codecs import BloscCodec
 from zarr.storage import LocalStore
 
+from processor.ome_metadata import ATTR_KEY, ACQUISITION_KEY, acquisition_metadata
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -330,6 +332,7 @@ def open_image(filepath):
         "physical": physical,
         "dtype": dtype,
         "vips_format": vips_format,
+        "acquisition": acquisition_metadata(ome_xml),
     }
 
 
@@ -590,6 +593,11 @@ def write_ome_zarr(image_info, pyramid_plan, out_path, config,
     omero = build_omero(image_info, smallest, config)
     if omero:
         root.attrs["omero"] = omero
+
+    # Objective, imaging mode, microscope, fluorophores... from the OME-XML, for the
+    # viewer's side panel. OME-Zarr has no place for these, so they go under our own key.
+    if image_info.get("acquisition"):
+        root.attrs[ATTR_KEY] = {ACQUISITION_KEY: image_info["acquisition"]}
 
 
 def build_omero(image_info, smallest_level, config):
