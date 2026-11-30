@@ -26,6 +26,7 @@ from zarr.codecs import BloscCodec
 from zarr.storage import LocalStore
 
 from processor.ome_metadata import ATTR_KEY, ACQUISITION_KEY, acquisition_metadata
+from processor import version
 
 logging.basicConfig(
     level=logging.INFO,
@@ -594,10 +595,16 @@ def write_ome_zarr(image_info, pyramid_plan, out_path, config,
     if omero:
         root.attrs["omero"] = omero
 
-    # Objective, imaging mode, microscope, fluorophores... from the OME-XML, for the
-    # viewer's side panel. OME-Zarr has no place for these, so they go under our own key.
+    # Our own block (OME-Zarr has no place for these): which converter wrote this, the
+    # source file, and the objective, imaging mode, microscope and dyes from the
+    # OME-XML for the viewer's side panel.
+    block = {
+        "converter": {"name": version.NAME, "version": version.VERSION},
+        "source": {"file_name": os.path.basename(image_info["filepath"])},
+    }
     if image_info.get("acquisition"):
-        root.attrs[ATTR_KEY] = {ACQUISITION_KEY: image_info["acquisition"]}
+        block[ACQUISITION_KEY] = image_info["acquisition"]
+    root.attrs[ATTR_KEY] = block
 
 
 def build_omero(image_info, smallest_level, config):
