@@ -99,3 +99,45 @@ The output is compatible with any OME-Zarr / NGFF viewer:
 - [Viv](https://github.com/hms-dbmi/viv)
 - [OMERO](https://www.openmicroscopy.org/omero/)
 - [Neuroglancer](https://github.com/google/neuroglancer)
+
+## Fixing outputs made by older versions
+
+`scripts/patch_zarr_scale.py` updates the root `zarr.json` of OME-Zarr assets this
+converter has already made, so they match what the current version writes. Image
+chunks are never touched. Per asset it:
+
+- **Fixes the scale** of outputs from before v1.3.5, which stored it in pixels
+  (XY 1, 2, 4… and Z as a ratio) under a micrometer label. The scale bar, Z
+  spacing and the viewer's pixel size are wrong on those until patched. The real
+  pixel size is read from the source TIFF's OME-XML header (a few KB through HTTP
+  range requests; the TIFF isn't downloaded).
+- **Adds the `pennsieve` block** (v1.3.8+): converter name, source file name, and
+  the acquisition details from the same header (objective, imaging mode,
+  microscope, detector, per-channel dye and wavelengths), which the viewer's side
+  panel shows. A `patched` entry records the date and what changed.
+
+Assets that are already up to date, or weren't made by this converter, are
+skipped, so it's safe to run on a mixed list and to run again.
+
+Requirements: Python 3.10+, standard library for a dry run; `boto3` for `--apply`.
+
+```bash
+export PENNSIEVE_API_KEY=...  PENNSIEVE_API_SECRET=...   # renews its own session
+# packages.txt: "N:package:... N:dataset:..." per line, or a run list with a
+# "# DATASET_ID=N:dataset:..." header and one package ID per line
+
+python scripts/patch_zarr_scale.py packages.txt                 # dry run: reports, writes nothing
+python scripts/patch_zarr_scale.py packages.txt --apply --main-bucket <platform storage bucket>
+```
+
+`--apply` needs AWS credentials that can read and write the asset buckets. Assets
+under a `b11f440c/` CloudFront prefix are in `prd-sparc-storage-use1`; the others
+are in the platform's main storage bucket, given with `--main-bucket`. Before each
+write the script checks the S3 object still matches what CloudFront served, and
+saves the original to `--backup-dir` (default `zarr_scale_backups/`), so a write
+can be undone by copying that file back.
+
+Afterwards, invalidate the CloudFront paths listed in
+`cloudfront_invalidation_paths.txt` (one `zarr.json` per patched asset) on the
+assets distribution, or viewers keep the cached version until it expires.
+`--no-acquisition` fixes scales only.
