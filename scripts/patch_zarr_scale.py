@@ -12,12 +12,22 @@ The XY pixel size isn't stored in the zarr, so it is read from the source
 TIFF's OME-XML (first IFD only, with HTTP range reads; the TIFF isn't
 downloaded).
 
+From the same OME-XML it also adds the "pennsieve" block that the converter
+writes since v1.3.8 (see processor/ome_metadata.py): the converter's name, the
+source file name, and the acquisition metadata (objective, imaging mode,
+microscope, detector, per-channel dye and wavelengths), under
+attributes.pennsieve, where the viewer's side panel reads it. A "patched" entry
+records the date and what changed. This applies to every asset from this
+converter, including ones whose scale is already right. --no-acquisition skips
+the block and fixes scales only.
+
 Reads go through the Pennsieve API (asset list, signed CloudFront URLs, source
-file URLs), so a dry run needs only a Pennsieve session token. --apply writes
+file URLs), so a dry run needs only Pennsieve credentials. --apply writes
 with boto3 and needs S3 write access to the asset buckets.
 
 Usage:
-  export PENNSIEVE_SESSION_TOKEN=...          # api2.pennsieve.io session token
+  export PENNSIEVE_API_KEY=... PENNSIEVE_API_SECRET=...   # renews its session itself
+  # (or export PENNSIEVE_SESSION_TOKEN=..., which expires after about an hour)
   python patch_zarr_scale.py packages.txt                     # dry run
   python patch_zarr_scale.py packages.txt --apply --main-bucket <bucket>
 
@@ -25,8 +35,9 @@ packages.txt: one "N:package:... N:dataset:..." per line, or a run list with a
 "# DATASET_ID=N:dataset:..." header and one package ID per line.
 
 Only assets whose zarr.json carries this converter's signature ("Pyramid with
-initial_downsample=") and whose current scale matches the old formula are
-changed; everything else is reported and skipped (NIfTI assets, already-fixed
+initial_downsample=") are changed. Their scale is changed only when it matches
+the old formula, and the pennsieve block only when it's missing or differs;
+everything else is reported and skipped (NIfTI assets, already-fixed
 assets, files whose metadata doesn't match). Each original zarr.json is saved
 under --backup-dir before it is overwritten, and the CloudFront paths to
 invalidate are written to --invalidations.
@@ -39,9 +50,15 @@ import os
 import re
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+
+# The converter's extractor (standard library only), so both write the same block
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from processor.ome_metadata import ACQUISITION_KEY, ATTR_KEY, acquisition_metadata  # noqa: E402
+from processor.version import NAME as CONVERTER_NAME  # noqa: E402
 
 API = os.environ.get("PENNSIEVE_API_HOST", "https://api.pennsieve.io")
 API2 = os.environ.get("PENNSIEVE_API2_HOST", "https://api2.pennsieve.io")
@@ -59,16 +76,43 @@ UNIT_TO_UM = {
 
 # ---------------------------------------------------------------- HTTP helpers
 
-def _token():
+_session = {"token": None, "at": 0.0}
+
+
+def _login():
+    """Session token from PENNSIEVE_API_KEY/SECRET via Pennsieve's Cognito pool."""
+    pool = json.load(urllib.request.urlopen(f"{API}/authentication/cognito-config", timeout=60))["tokenPool"]
+    body = json.dumps({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": pool["appClientId"],
+                       "AuthParameters": {"USERNAME": os.environ["PENNSIEVE_API_KEY"],
+                                          "PASSWORD": os.environ["PENNSIEVE_API_SECRET"]}}).encode()
+    req = urllib.request.Request(f"https://cognito-idp.{pool['region']}.amazonaws.com/", data=body, headers={
+        "Content-Type": "application/x-amz-json-1.1",
+        "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth"})
+    return json.load(urllib.request.urlopen(req, timeout=60))["AuthenticationResult"]["AccessToken"]
+
+
+def _token(refresh=False):
+    """API key/secret (renewed every 45 min, or on refresh) or a fixed PENNSIEVE_SESSION_TOKEN."""
+    if os.environ.get("PENNSIEVE_API_KEY") and os.environ.get("PENNSIEVE_API_SECRET"):
+        if refresh or not _session["token"] or time.time() - _session["at"] > 45 * 60:
+            _session["token"], _session["at"] = _login(), time.time()
+        return _session["token"]
     t = os.environ.get("PENNSIEVE_SESSION_TOKEN")
     if not t:
-        sys.exit("Set PENNSIEVE_SESSION_TOKEN")
+        sys.exit("Set PENNSIEVE_API_KEY and PENNSIEVE_API_SECRET (or PENNSIEVE_SESSION_TOKEN)")
     return t
 
 
 def api_get(url):
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token()}"})
-    return json.load(urllib.request.urlopen(req, timeout=60))
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token(refresh=attempt == 1)}"})
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except urllib.error.HTTPError as e:
+            # An expired session shows up as 401 (or 403 on api2); log in again once
+            if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
+                continue
+            raise
 
 
 def http_get(url, rng=None):
@@ -213,13 +257,47 @@ def read_packages(path):
     return out
 
 
+def with_metadata(attrs, xml, file_name):
+    """(attrs with the pennsieve block brought up to date, note), or (None, why not).
+
+    The block is what the converter writes since v1.3.8: converter (name only here;
+    the version that made an old asset isn't known), source file name, and the
+    acquisition metadata from the OME-XML. Keys already in the block are kept unless
+    replaced; only this converter's assets get here (we fetch their OME-XML).
+    """
+    if not xml:
+        return None, "no source OME-XML read"
+    old = dict(attrs.get(ATTR_KEY) or {})
+    block = dict(old)
+    block.pop("patched", None)
+    block.setdefault("converter", {"name": CONVERTER_NAME})
+    if file_name:
+        block["source"] = {**block.get("source", {}), "file_name": file_name}
+    md = acquisition_metadata(xml)
+    if md is not None:
+        block[ACQUISITION_KEY] = md
+    before = {k: v for k, v in old.items() if k != "patched"}
+    if block == before:
+        return None, "already present"
+    out = dict(attrs)
+    out[ATTR_KEY] = block
+    if md is None:
+        return out, "converter and source file name (no acquisition details in the OME-XML)"
+    obj = md.get("objective", {})
+    summary = [f"{obj['magnification']}x" if "magnification" in obj else None,
+               f"NA {obj['numerical_aperture']}" if "numerical_aperture" in obj else None,
+               md.get("imaging_mode"), md.get("microscope"),
+               f"{len(md['channels'])} channels with dye/wavelengths" if "channels" in md else None]
+    return out, ", ".join(x for x in summary if x) or "converter and source file name"
+
+
 def source_url(pkg):
     srcs = api_get(f"{API}/packages/{pkg}/sources")
     tiffs = [s["content"] for s in srcs
              if s["content"].get("filename", "").lower().endswith((".tif", ".tiff"))]
     if len(tiffs) != 1:
         raise ValueError(f"{len(tiffs)} TIFF source files")
-    return api_get(f"{API}/packages/{pkg}/files/{tiffs[0]['id']}")["url"]
+    return api_get(f"{API}/packages/{pkg}/files/{tiffs[0]['id']}")["url"], tiffs[0]["filename"]
 
 
 def s3_location(asset_url, base_url, main_bucket):
@@ -242,6 +320,8 @@ def main():
     ap.add_argument("--main-bucket", help="bucket for assets without a CloudFront prefix (needed with --apply)")
     ap.add_argument("--backup-dir", default="zarr_scale_backups")
     ap.add_argument("--invalidations", default="cloudfront_invalidation_paths.txt")
+    ap.add_argument("--no-acquisition", action="store_true",
+                    help="fix scales only; don't add the pennsieve metadata block")
     a = ap.parse_args()
 
     s3 = None
@@ -263,7 +343,7 @@ def main():
         if not zarrs:
             print(f"{pkg}\tSKIP no ready ome-zarr asset"); counts["skip"] = counts.get("skip", 0) + 1
             continue
-        xml = None
+        xml, src_name = None, None
         for asset in zarrs:
             if asset["id"] in seen:
                 continue
@@ -275,18 +355,34 @@ def main():
                 attrs = attrs_doc.get("attributes", {})
                 ms = (attrs.get("multiscales") or [{}])[0]
                 if SIGNATURE in ms.get("metadata", {}).get("description", "") and xml is None:
-                    xml = tiff_description(source_url(pkg))
-                new_attrs, note = new_multiscales(attrs, xml or "")
+                    src, src_name = source_url(pkg)
+                    xml = tiff_description(src)
+                scaled, note = new_multiscales(attrs, xml or "")
+                acq_attrs, acq_note = (None, None) if a.no_acquisition else with_metadata(scaled or attrs, xml, src_name)
             except Exception as e:  # report and keep going
                 print(f"{tag}\tERROR {type(e).__name__}: {e}"); counts["error"] = counts.get("error", 0) + 1
                 continue
+            new_attrs = acq_attrs or scaled
             if new_attrs is None:
-                print(f"{tag}\tSKIP {note}"); counts["skip"] = counts.get("skip", 0) + 1
+                print(f"{tag}\tSKIP scale: {note}" + (f"; metadata: {acq_note}" if acq_note else ""))
+                counts["skip"] = counts.get("skip", 0) + 1
                 continue
-            old_s = [d["coordinateTransformations"][0]["scale"] for d in ms["datasets"]]
-            new_s = [d["coordinateTransformations"][0]["scale"] for d in new_attrs["multiscales"][0]["datasets"]]
-            print(f"{tag}\t{'PATCH' if a.apply else 'WOULD PATCH'} {note}\n"
-                  f"\t\tlevel 0: {old_s[0]} -> {[round(v, 6) for v in new_s[0]]} ({len(new_s)} levels)")
+            lines = []
+            if scaled is not None:
+                old_s = [d["coordinateTransformations"][0]["scale"] for d in ms["datasets"]]
+                new_s = [d["coordinateTransformations"][0]["scale"] for d in scaled["multiscales"][0]["datasets"]]
+                lines.append(f"scale: {note}; level 0: {old_s[0]} -> {[round(v, 6) for v in new_s[0]]} "
+                             f"({len(new_s)} levels)")
+            else:
+                lines.append(f"scale: unchanged ({note})")
+            if acq_attrs is not None:
+                lines.append(f"metadata: {acq_note}")
+            print(f"{tag}\t{'PATCH' if a.apply else 'WOULD PATCH'}\n" + "".join(f"\t\t{l}\n" for l in lines), end="")
+            if acq_attrs is not None:
+                changes = (["scale"] if scaled is not None else []) + ["pennsieve metadata"]
+                new_attrs[ATTR_KEY]["patched"] = {
+                    "by": "processor_tiff_zarr_converter/scripts/patch_zarr_scale.py",
+                    "date": datetime.date.today().isoformat(), "changes": changes}
             new_doc = dict(attrs_doc, attributes=new_attrs)
             path = url.split("://", 1)[1].split("/", 1)[1]
             if a.apply:
@@ -308,11 +404,16 @@ def main():
                     continue
             inval.append("/" + path + "zarr.json")
             counts["patch"] = counts.get("patch", 0) + 1
+            if scaled is not None:
+                counts["scale"] = counts.get("scale", 0) + 1
+            if acq_attrs is not None:
+                counts["acquisition"] = counts.get("acquisition", 0) + 1
 
     with open(a.invalidations, "w") as f:
         f.write("\n".join(inval) + ("\n" if inval else ""))
-    print(f"\nSummary: {counts.get('patch', 0)} {'patched' if a.apply else 'to patch'}, "
-          f"{counts.get('skip', 0)} skipped, {counts.get('error', 0)} errors")
+    print(f"\nSummary: {counts.get('patch', 0)} {'patched' if a.apply else 'to patch'} "
+          f"({counts.get('scale', 0)} with a scale fix, {counts.get('acquisition', 0)} with "
+          f"metadata), {counts.get('skip', 0)} skipped, {counts.get('error', 0)} errors")
     if inval:
         print(f"CloudFront paths to invalidate ({len(inval)}): {a.invalidations}"
               + ("" if a.apply else " (dry run: nothing was written)"))
