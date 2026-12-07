@@ -198,9 +198,17 @@ def new_multiscales(attrs, xml):
         return None, "no multiscales"
     if ms.get("metadata", {}).get(FIX_MARKER):
         return None, "already patched"
-    if SIGNATURE not in ms.get("metadata", {}).get("description", ""):
+    desc = ms.get("metadata", {}).get("description", "")
+    if SIGNATURE not in desc:
         return None, "not written by the TIFF converter"
-    z_down = "z_downsampled=True" in ms["metadata"]["description"]
+    # v1.3.8+ records its version; v1.3.5 and later already write micrometers
+    version = ((attrs.get(ATTR_KEY) or {}).get("converter") or {}).get("version", "")
+    vm = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", version)
+    if vm and tuple(int(x) for x in vm.groups()) >= (1, 3, 5):
+        return None, f"written by {version}, which writes micrometers"
+    m = re.search(r"initial_downsample=([\d.]+?),", desc)
+    initial_ds = float(m.group(1)) if m else 1.0
+    z_down = "z_downsampled=True" in desc
     names = [a["name"] for a in ms["axes"]]
     is_3d = names == ["c", "z", "y", "x"]
     if not is_3d and names != ["c", "y", "x"]:
@@ -212,12 +220,15 @@ def new_multiscales(attrs, xml):
 
     new_ms = json.loads(json.dumps(ms))
     changed = False
-    for ds in new_ms["datasets"]:
+    for i, ds in enumerate(new_ms["datasets"]):
         t = next(t for t in ds["coordinateTransformations"] if t["type"] == "scale")
         s = t["scale"]
         shrink = s[-1]
-        if s[-2] != shrink or shrink < 1 or shrink != int(shrink):
-            return None, f"level {ds['path']} XY scale {s[-2:]} isn't a pixel shrink factor"
+        # Old versions wrote XY = initial_downsample * 2**level. A micrometer scale
+        # with whole-number pixels (e.g. 2 µm: 2, 4, 8) would otherwise pass for it.
+        if s[-2] != shrink or not close(shrink, initial_ds * 2 ** i):
+            return None, (f"level {ds['path']} XY scale {s[-2:]} isn't the pixel shrink factor "
+                          f"({initial_ds * 2 ** i:g}); already in micrometers?")
         z_mult = shrink if z_down else 1.0
         if is_3d and not close(s[1], old_ratio * z_mult):
             return None, (f"level {ds['path']} Z scale {s[1]} doesn't match the old formula "
@@ -300,6 +311,26 @@ def source_url(pkg):
     return api_get(f"{API}/packages/{pkg}/files/{tiffs[0]['id']}")["url"], tiffs[0]["filename"]
 
 
+def shared_assets(packages):
+    """{asset id: packages} for ome-zarr assets listed under more than one package.
+
+    Such an asset was made from one of those packages' files, but which one isn't
+    recorded, so it's left alone rather than stamped with the wrong source.
+    """
+    owners = {}
+    for i, (pkg, ds) in enumerate(packages, 1):
+        try:
+            r = api_get(f"{API2}/packages/assets?package_id={pkg}&dataset_id={ds}")
+        except urllib.error.HTTPError:
+            continue  # reported in the main pass
+        for x in r["assets"]:
+            if x["asset_type"] == "ome-zarr":
+                owners.setdefault(x["id"], set()).add(pkg)
+        if i % 500 == 0:
+            print(f"# checked {i}/{len(packages)} packages for shared assets", file=sys.stderr)
+    return {k: v for k, v in owners.items() if len(v) > 1}
+
+
 def s3_location(asset_url, base_url, main_bucket):
     """Bucket and key prefix of an asset, from its CloudFront URL."""
     path = asset_url.split("://", 1)[1].split("/", 1)[1].strip("/")
@@ -330,8 +361,10 @@ def main():
         s3 = boto3.client("s3")
         os.makedirs(a.backup_dir, exist_ok=True)
 
+    packages = read_packages(a.packages)
+    shared = shared_assets(packages)
     seen, counts, inval = set(), {}, []
-    for pkg, ds in read_packages(a.packages):
+    for pkg, ds in packages:
         try:
             r = api_get(f"{API2}/packages/assets?package_id={pkg}&dataset_id={ds}")
         except urllib.error.HTTPError as e:
@@ -349,6 +382,11 @@ def main():
                 continue
             seen.add(asset["id"])
             tag = f"{pkg}\t{asset['id']}"
+            if asset["id"] in shared:
+                print(f"{tag}\tSKIP asset shared by {len(shared[asset['id']])} packages; "
+                      f"which source file it came from isn't known")
+                counts["skip"] = counts.get("skip", 0) + 1
+                continue
             try:
                 url = asset["asset_url"].rstrip("/") + "/"
                 attrs_doc = json.loads(http_get(url + "zarr.json" + q))
