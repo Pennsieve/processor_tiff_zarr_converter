@@ -52,6 +52,7 @@ import struct
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -62,9 +63,13 @@ from processor.version import NAME as CONVERTER_NAME  # noqa: E402
 
 API = os.environ.get("PENNSIEVE_API_HOST", "https://api.pennsieve.io")
 API2 = os.environ.get("PENNSIEVE_API2_HOST", "https://api2.pennsieve.io")
+CLIENT = "processor_tiff_zarr_converter/scripts/patch_zarr_scale.py"
 # CloudFront path prefix -> bucket. The prefix is md5(bucket)[:8]; assets without a
 # prefix are in the platform's main storage bucket (--main-bucket).
 PREFIX_BUCKETS = {"b11f440c": "prd-sparc-storage-use1"}
+# The assets distribution's S3 origins all have this origin path, so a CloudFront
+# path /O367/D819/... is the S3 key viewer-assets/O367/D819/...
+ORIGIN_PATH = "viewer-assets"
 SIGNATURE = "Pyramid with initial_downsample="
 FIX_MARKER = "scale_units"
 
@@ -113,6 +118,32 @@ def api_get(url):
             if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
                 continue
             raise
+
+
+def api_post(url, body):
+    """POST JSON with the session token; renews the session once on 401/403, like api_get."""
+    data = json.dumps(body).encode()
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "Authorization": f"Bearer {_token(refresh=attempt == 1)}",
+            "Content-Type": "application/json",
+            "X-Pennsieve-Client": CLIENT})
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
+                continue
+            raise
+
+
+def file_url(pkg, ds):
+    """Signed link to a package's source file, from the download service.
+
+    GET /packages/{id}/files/{file} was retired (410); a package is one file, and
+    purpose "view" keeps these header reads out of the download counts.
+    """
+    return api_post(f"{API2}/downloads/files/url?dataset_id={urllib.parse.quote(ds)}",
+                    {"packageId": pkg, "purpose": "view"})["url"]
 
 
 def http_get(url, rng=None):
@@ -302,13 +333,13 @@ def with_metadata(attrs, xml, file_name):
     return out, ", ".join(x for x in summary if x) or "converter and source file name"
 
 
-def source_url(pkg):
+def source_url(pkg, ds):
     srcs = api_get(f"{API}/packages/{pkg}/sources")
     tiffs = [s["content"] for s in srcs
              if s["content"].get("filename", "").lower().endswith((".tif", ".tiff"))]
     if len(tiffs) != 1:
         raise ValueError(f"{len(tiffs)} TIFF source files")
-    return api_get(f"{API}/packages/{pkg}/files/{tiffs[0]['id']}")["url"], tiffs[0]["filename"]
+    return file_url(pkg, ds), tiffs[0]["filename"]
 
 
 def shared_assets(packages):
@@ -331,15 +362,16 @@ def shared_assets(packages):
     return {k: v for k, v in owners.items() if len(v) > 1}
 
 
-def s3_location(asset_url, base_url, main_bucket):
+def s3_location(asset_url, base_url, main_bucket, origin_path=ORIGIN_PATH):
     """Bucket and key prefix of an asset, from its CloudFront URL."""
     path = asset_url.split("://", 1)[1].split("/", 1)[1].strip("/")
     first = path.split("/", 1)[0]
+    root = origin_path.strip("/") + "/" if origin_path.strip("/") else ""
     if first in PREFIX_BUCKETS:
-        return PREFIX_BUCKETS[first], path.split("/", 1)[1]
+        return PREFIX_BUCKETS[first], root + path.split("/", 1)[1]
     if re.fullmatch(r"[0-9a-f]{8}", first):
         raise ValueError(f"unknown CloudFront prefix {first}; add it to PREFIX_BUCKETS")
-    return main_bucket, path
+    return main_bucket, root + path
 
 
 # ---------------------------------------------------------------- main
@@ -349,6 +381,8 @@ def main():
     ap.add_argument("packages")
     ap.add_argument("--apply", action="store_true", help="write the patched zarr.json files (default: dry run)")
     ap.add_argument("--main-bucket", help="bucket for assets without a CloudFront prefix (needed with --apply)")
+    ap.add_argument("--origin-path", default=ORIGIN_PATH,
+                    help=f"S3 key prefix of the CloudFront origins (default: {ORIGIN_PATH})")
     ap.add_argument("--backup-dir", default="zarr_scale_backups")
     ap.add_argument("--invalidations", default="cloudfront_invalidation_paths.txt")
     ap.add_argument("--no-acquisition", action="store_true",
@@ -393,7 +427,7 @@ def main():
                 attrs = attrs_doc.get("attributes", {})
                 ms = (attrs.get("multiscales") or [{}])[0]
                 if SIGNATURE in ms.get("metadata", {}).get("description", "") and xml is None:
-                    src, src_name = source_url(pkg)
+                    src, src_name = source_url(pkg, ds)
                     xml = tiff_description(src)
                 scaled, note = new_multiscales(attrs, xml or "")
                 acq_attrs, acq_note = (None, None) if a.no_acquisition else with_metadata(scaled or attrs, xml, src_name)
@@ -425,7 +459,7 @@ def main():
             path = url.split("://", 1)[1].split("/", 1)[1]
             if a.apply:
                 try:
-                    bucket, prefix = s3_location(url, c["base_url"], a.main_bucket)
+                    bucket, prefix = s3_location(url, c["base_url"], a.main_bucket, a.origin_path)
                     if not bucket:
                         raise ValueError("asset has no CloudFront prefix; pass --main-bucket")
                     key = prefix.rstrip("/") + "/zarr.json"
