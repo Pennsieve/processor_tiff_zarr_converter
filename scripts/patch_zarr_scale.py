@@ -108,11 +108,28 @@ def _token(refresh=False):
     return t
 
 
+def _open_json(req, tries=4):
+    """urlopen + JSON, retrying network hiccups (timeouts, dropped connections) with backoff.
+
+    HTTP errors are not retried here; the callers handle those.
+    """
+    for i in range(tries):
+        try:
+            return json.load(urllib.request.urlopen(req, timeout=60))
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if i == tries - 1:
+                raise
+            print(f"# network error ({e}); retrying in {5 * 2 ** i}s", file=sys.stderr)
+            time.sleep(5 * 2 ** i)
+
+
 def api_get(url):
     for attempt in (0, 1):
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {_token(refresh=attempt == 1)}"})
         try:
-            return json.load(urllib.request.urlopen(req, timeout=60))
+            return _open_json(req)
         except urllib.error.HTTPError as e:
             # An expired session shows up as 401 (or 403 on api2); log in again once
             if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
@@ -129,7 +146,7 @@ def api_post(url, body):
             "Content-Type": "application/json",
             "X-Pennsieve-Client": CLIENT})
         try:
-            return json.load(urllib.request.urlopen(req, timeout=60))
+            return _open_json(req)
         except urllib.error.HTTPError as e:
             if e.code in (401, 403) and attempt == 0 and os.environ.get("PENNSIEVE_API_KEY"):
                 continue
